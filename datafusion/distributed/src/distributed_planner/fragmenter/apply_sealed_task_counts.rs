@@ -5,7 +5,9 @@ use crate::{NetworkBoundaryExt, NetworkShuffleExec};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, internal_err};
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
+};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -73,6 +75,7 @@ impl InjectNetworkBoundaryContext<'_> {
         } else if plan.is_network_boundary() {
             if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
                 && matches!(shuffle.mode, ShuffleMode::Direct)
+                && matches!(shuffle.producer_partitioning, Partitioning::Hash(_, _))
             {
                 let consumer_partitions = shuffle.producer_partitioning.partition_count();
                 // now that task_count is the final reconciled consumer count,

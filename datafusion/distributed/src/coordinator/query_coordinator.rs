@@ -7,9 +7,7 @@ use crate::coordinator::dynamic_filter_registry::HEAD_TASK_KEY;
 use crate::coordinator::latency_metric::LatencyMetric;
 use crate::coordinator::spawner::Spawner;
 use crate::dynamic_filtering::{
-    discover_dynamic_filter_consumers, is_local_dynamic_filtering_enabled,
-    is_remote_dynamic_filtering_enabled,
-    maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
+    discover_dynamic_filter_consumers, is_remote_dynamic_filtering_enabled,
     produced_dynamic_filter_streams,
 };
 use crate::events::{RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers};
@@ -41,6 +39,7 @@ use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt};
 use http::HeaderMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -112,6 +111,7 @@ impl QueryCoordinator {
             completed_dynamic_filter_store: &self.completed_dynamic_filter_store,
             dynamic_filter_registry: &self.dynamic_filter_registry,
             spawner: &self.spawner,
+            shared_encoded_plan: Arc::new(OnceCell::new()),
         }
     }
 
@@ -176,6 +176,9 @@ pub(super) struct StageCoordinator<'a> {
     completed_dynamic_filter_store: &'a Option<Arc<Store<TaskCompletedDynamicFilters>>>,
     dynamic_filter_registry: &'a Arc<DynamicFilterRegistry>,
     spawner: &'a Spawner,
+    /// Cached protobuf encoding of the stage plan when `!depends_on_task_index`, shared across
+    /// all remote tasks of the stage so we encode the plan once instead of `task_count` times.
+    shared_encoded_plan: Arc<OnceCell<Vec<u8>>>,
 }
 
 pub(super) struct WorkerConnectionResult {
@@ -267,6 +270,7 @@ impl<'a> StageCoordinator<'a> {
 
         let TaskSpecializedPlan {
             plan: task_specialized_plan,
+            depends_on_task_index,
             work_unit_feed_declarations,
         } = self.task_specialized_plan(task_i)?;
 
@@ -302,6 +306,8 @@ impl<'a> StageCoordinator<'a> {
                 target_worker_url: URL_PLACEHOLDER.clone(),
                 query_start_time_ns: self.metrics.instantiation_time,
             },
+            depends_on_task_index,
+            shared_encoded_plan: Arc::clone(&self.shared_encoded_plan),
             coordinator_to_worker_tx: Mutex::new(None),
         };
 
@@ -525,9 +531,9 @@ impl<'a> StageCoordinator<'a> {
         let wuf_registry = session_config
             .get_extension::<WorkUnitFeedRegistry>()
             .unwrap_or_default();
-        let dynamic_filtering_enabled = is_local_dynamic_filtering_enabled(session_config);
 
         let mut work_unit_feed_declarations = vec![];
+        let mut depends_on_task_index = false;
         let d_ctx = DistributedTaskContext {
             task_index: task_i,
             task_count: self.task_count,
@@ -536,6 +542,7 @@ impl<'a> StageCoordinator<'a> {
         let plan = Arc::clone(self.plan);
         let transformed = plan.transform_down_with_dt_ctx(d_ctx, |plan, d_ctx| {
             if let Some(wuf) = wuf_registry.get_work_unit_feed(&plan) {
+                depends_on_task_index = true;
                 work_unit_feed_declarations.push(WorkUnitFeedDeclaration {
                     id: wuf.id(),
                     partitions: plan.properties().partitioning.partition_count(),
@@ -552,11 +559,13 @@ impl<'a> StageCoordinator<'a> {
             };
 
             if let Some(ciu) = plan.downcast_ref::<ChildrenIsolatorUnionExec>() {
+                depends_on_task_index = true;
                 let ciu = ciu.to_task_specialized(d_ctx.task_index);
                 return Ok(Transformed::yes(Arc::new(ciu)));
             };
 
             if let Some(dle) = plan.downcast_ref::<DistributedLeafExec>() {
+                depends_on_task_index = true;
                 let specialized = dle.to_task_specialized(d_ctx.task_index);
                 return Ok(Transformed::yes(specialized));
             }
@@ -575,16 +584,10 @@ impl<'a> StageCoordinator<'a> {
             // we are explicitly not retransforming the entire plan. if other operators cause shared state errors they will error out.
             Ok(Transformed::no(plan))
         })?;
-        let plan = if dynamic_filtering_enabled {
-            maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships(
-                Arc::clone(&transformed.data),
-                self.task_ctx,
-            )?
-        } else {
-            transformed.data
-        };
+        let plan = transformed.data;
         Ok(TaskSpecializedPlan {
             plan,
+            depends_on_task_index,
             work_unit_feed_declarations,
         })
     }
@@ -611,6 +614,7 @@ impl Drop for TaskReports {
 
 struct TaskSpecializedPlan {
     plan: Arc<dyn ExecutionPlan>,
+    depends_on_task_index: bool,
     work_unit_feed_declarations: Vec<WorkUnitFeedDeclaration>,
 }
 
@@ -672,6 +676,11 @@ struct Dialer {
     query_finished: CancellationToken,
     headers: HeaderMap,
     set_plan_request_template: SetPlanRequest,
+    /// Whether the task-specialized plan differs per task. When it does not, remote tasks share
+    /// a single protobuf encoding of the plan through `shared_encoded_plan`.
+    depends_on_task_index: bool,
+    /// Cached protobuf encoding of the stage plan, shared across all remote tasks of the stage.
+    shared_encoded_plan: Arc<OnceCell<Vec<u8>>>,
     // Results
     coordinator_to_worker_tx: Mutex<Option<UnboundedSender<CoordinatorToWorkerMsg>>>,
 }
@@ -712,6 +721,19 @@ impl CoordinatorToWorkerDialer for Dialer {
             }
             _ => {
                 self.metrics.remote_coordinator_channels.add(1);
+                // Tasks of a stage are spawned concurrently; `OnceCell::get_or_try_init` ensures
+                // only the first remote task encodes the stage plan while concurrent tasks await
+                // the cached bytes.
+                if !self.depends_on_task_index {
+                    let bytes = self
+                        .shared_encoded_plan
+                        .get_or_try_init(|| async {
+                            set_plan_request.plan.clone().encode(&self.task_ctx)
+                        })
+                        .await?
+                        .clone();
+                    set_plan_request.plan = MaybeEncoded::Encoded(bytes);
+                }
                 let ch_resolver = get_distributed_channel_resolver(self.task_ctx.as_ref());
                 ch_resolver.get_worker_client_for_url(&url).await
             }

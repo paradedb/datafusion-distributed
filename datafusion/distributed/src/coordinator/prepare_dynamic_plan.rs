@@ -61,10 +61,7 @@ pub(super) async fn prepare_dynamic_plan(
             Ok(Transformed::yes(nb))
         })?;
 
-    Ok(PreparedPlan {
-        plan_for_viz: plan_for_viz.data,
-        head_stage,
-    })
+    PreparedPlan::try_new(head_stage, plan_for_viz.data)
 }
 
 struct DynamicPlanBuilder<'a> {

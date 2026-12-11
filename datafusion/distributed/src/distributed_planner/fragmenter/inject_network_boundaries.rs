@@ -373,7 +373,25 @@ async fn _inject_network_boundaries(
             Partitioning::Hash(_, _) | Partitioning::Range(_)
         )
     {
-        let original_partitioning = r_exec.partitioning().clone();
+        let (plan, original_partitioning) = match r_exec.partitioning() {
+            Partitioning::Hash(exprs, p)
+                if nb_ctx.d_cfg.shuffle_partitions_per_task > 0
+                    && *p > nb_ctx.d_cfg.shuffle_partitions_per_task =>
+            {
+                let clamped =
+                    Partitioning::Hash(exprs.clone(), nb_ctx.d_cfg.shuffle_partitions_per_task);
+                let mut rebuilt =
+                    RepartitionExec::try_new(Arc::clone(r_exec.input()), clamped.clone())?;
+                if r_exec.preserve_order() {
+                    rebuilt = rebuilt.with_preserve_order();
+                }
+                (Arc::new(rebuilt) as Arc<dyn ExecutionPlan>, clamped)
+            }
+            other => {
+                let partitioning = other.clone();
+                (plan, partitioning)
+            }
+        };
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
             num: nb_ctx.fetch_add_stage_id(),

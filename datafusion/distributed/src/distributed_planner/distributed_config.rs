@@ -58,6 +58,11 @@ extensions_options! {
         /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`.
         /// It defaults to 0.
         pub max_tasks_per_stage: usize, default = 0
+        /// Maximum output partitions per consumer task for hash `NetworkShuffleExec` stages.
+        /// If set to 0 (the default), each consumer task keeps the `RepartitionExec`'s partition
+        /// count (`target_partitions`). Set to 1 for single-threaded worker processes so hash
+        /// shuffles produce `consumer_tasks` buckets instead of `consumer_tasks * target_partitions`.
+        pub shuffle_partitions_per_task: usize, default = 0
         /// Fan-out threshold for choosing between Direct and TwoPhase shuffle modes. In Direct mode
         /// the producer hashes into `consumer_task_count × consumer_partition_count` global buckets;
         /// TwoPhase mode is used when that product meets or exceeds this value, reducing the

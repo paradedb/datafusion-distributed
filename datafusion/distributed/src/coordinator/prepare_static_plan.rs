@@ -38,11 +38,7 @@ pub(super) async fn prepare_static_plan(
             stage.num(),
             stage.task_count(),
         );
-        let mut futures = Vec::with_capacity(stage.task_count());
-        for task_i in 0..stage.task_count() {
-            futures.push(stage_coordinator.init_bidirectional_stream(task_i));
-        }
-        let results = futures::future::try_join_all(futures).await?;
+        let results = stage_coordinator.init_bidirectional_streams().await?;
 
         let mut workers = Vec::with_capacity(stage.task_count());
         for (task_i, (url, worker_tx, worker_stream)) in results.into_iter().enumerate() {

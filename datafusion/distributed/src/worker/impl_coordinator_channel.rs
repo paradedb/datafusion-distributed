@@ -3,8 +3,8 @@ use crate::common::TreeNodeExt;
 use crate::common::on_drop_stream;
 use crate::coordinator::isolate_stage_plan_state;
 use crate::dynamic_filtering::{
-    apply_dynamic_filter_update, discover_dynamic_filter_consumers,
-    discover_dynamic_filter_producers,
+    CombinedDynamicFilter, apply_dynamic_filter_update, discover_dynamic_filter_consumers,
+    discover_dynamic_filter_producers, isolate_intersect_dual_role_producers,
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{TaskFinishedHandlers, WorkerPlanRewriteEvent, WorkerPlanRewriteHandlers};
@@ -186,8 +186,13 @@ impl Worker {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             let mut stream = stream.map_ok(set_work_unit_received_time);
+            let dynamic_filter_remote_producer_ids: HashSet<_> = request
+                .dynamic_filter_remote_producer_ids
+                .iter()
+                .copied()
+                .collect();
 
-            let setup_result: Result<TaskData> = async {
+            let setup_result: Result<(TaskData, HashSet<u64>)> = async {
                 let plan = match request.plan {
                     MaybeEncoded::Decoded(plan) => {
                         let severed =
@@ -209,27 +214,42 @@ impl Worker {
                     session_config: &session_config,
                 };
                 let plan = WorkerPlanRewriteHandlers::handle(ev).await?.plan;
+                let (plan, dual_role_intersect_ids) = isolate_intersect_dual_role_producers(
+                    plan,
+                    &dynamic_filter_remote_producer_ids,
+                    &task_ctx,
+                )?;
 
                 // Initialize partition count to the number of partitions in the stage
-                Ok(TaskData {
-                    base_plan: plan,
-                    final_plan: Arc::new(OnceLock::new()),
-                    task_ctx,
-                    metrics_tx: match collect_metrics {
-                        true => Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
-                        false => Arc::new(std::sync::Mutex::new(None)),
+                Ok((
+                    TaskData {
+                        base_plan: plan,
+                        final_plan: Arc::new(OnceLock::new()),
+                        task_ctx,
+                        metrics_tx: match collect_metrics {
+                            true => Arc::new(std::sync::Mutex::new(Some(metrics_tx))),
+                            false => Arc::new(std::sync::Mutex::new(None)),
+                        },
+                        completed_dynamic_filters_tx: match collect_dynamic_filters {
+                            true => Arc::new(std::sync::Mutex::new(Some(dynamic_filters_tx))),
+                            false => Arc::new(std::sync::Mutex::new(None)),
+                        },
+                        task_data_metrics: Arc::new(TaskDataMetrics::new(
+                            request.query_start_time_ns,
+                        )),
+                        outcome_tracker: Default::default(),
                     },
-                    completed_dynamic_filters_tx: match collect_dynamic_filters {
-                        true => Arc::new(std::sync::Mutex::new(Some(dynamic_filters_tx))),
-                        false => Arc::new(std::sync::Mutex::new(None)),
-                    },
-                    task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
-                    outcome_tracker: Default::default(),
-                })
+                    dual_role_intersect_ids,
+                ))
             }
             .await;
 
-            let task_data_result = setup_result.map_err(Arc::new);
+            let (task_data_result, dual_role_intersect_ids) = match setup_result {
+                Ok((task_data, dual_role_intersect_ids)) => {
+                    (Ok(task_data), dual_role_intersect_ids)
+                }
+                Err(err) => (Err(Arc::new(err)), HashSet::new()),
+            };
             match write_guard.write(task_data_result.clone()) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -268,11 +288,6 @@ impl Worker {
                 )?;
                 let load_info_rxs = sampler_gate.take_receivers();
 
-                let dynamic_filter_remote_producer_ids: HashSet<_> = request
-                    .dynamic_filter_remote_producer_ids
-                    .iter()
-                    .copied()
-                    .collect();
                 let producer_filters = discover_dynamic_filter_producers(&task_data.base_plan)?
                     .into_iter()
                     .filter(|producer| dynamic_filter_remote_producer_ids.contains(&producer.id))
@@ -282,35 +297,66 @@ impl Worker {
                         .into_iter()
                         .map(|consumer| (consumer.id, consumer))
                         .collect();
+                let mut combined_dynamic_filters = HashMap::new();
+                let mut local_update_streams = Vec::new();
+                for producer in &producer_filters {
+                    if !dual_role_intersect_ids.contains(&producer.id) {
+                        continue;
+                    }
+                    let Some(consumer) = dynamic_filter_consumers.get(&producer.id) else {
+                        return Err(internal_datafusion_err!(
+                            "isolated dual-role dynamic filter {} missing local consumer",
+                            producer.id
+                        ));
+                    };
+                    let combined = CombinedDynamicFilter::try_new(
+                        Arc::clone(&consumer.expression),
+                        producer,
+                        &task_data.task_ctx,
+                    )?;
+                    combined_dynamic_filters.insert(producer.id, combined);
+                    local_update_streams.push(local_dynamic_filter_update_stream(
+                        producer.id,
+                        Arc::clone(&producer.expression),
+                    ));
+                }
                 Ok((
                     sampler_gate,
                     load_info_rxs,
                     producer_filters,
                     dynamic_filter_consumers,
+                    combined_dynamic_filters,
+                    local_update_streams,
                 ))
             })();
 
-            let (sampler_gate, load_info_rxs, producer_filters, dynamic_filter_consumers) =
-                match post_setup {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = w2c_stream_tx.send(Err(err));
-                        while stream.next().await.is_some() {}
-                        if entry.seal_with_value_if(
-                            |current| {
-                                current.as_ref().is_ok_and(|current| {
-                                    Arc::ptr_eq(&current.final_plan, &task_data.final_plan)
-                                })
-                            },
-                            Err(Arc::new(exec_datafusion_err!(
-                                "Coordinator channel closed for task {key:?}"
-                            ))),
-                        ) {
-                            task_data_entries.invalidate(&key).await;
-                        }
-                        return;
+            let (
+                sampler_gate,
+                load_info_rxs,
+                producer_filters,
+                dynamic_filter_consumers,
+                mut combined_dynamic_filters,
+                local_update_streams,
+            ) = match post_setup {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = w2c_stream_tx.send(Err(err));
+                    while stream.next().await.is_some() {}
+                    if entry.seal_with_value_if(
+                        |current| {
+                            current.as_ref().is_ok_and(|current| {
+                                Arc::ptr_eq(&current.final_plan, &task_data.final_plan)
+                            })
+                        },
+                        Err(Arc::new(exec_datafusion_err!(
+                            "Coordinator channel closed for task {key:?}"
+                        ))),
+                    ) {
+                        task_data_entries.invalidate(&key).await;
                     }
-                };
+                    return;
+                }
+            };
 
             let (producer_cancel_tx, producer_cancel_rx) = watch::channel(false);
             let dynamic_filter_task_ctx = Arc::clone(&task_data.task_ctx);
@@ -366,7 +412,39 @@ impl Worker {
 
             let _ = w2c_stream_tx.send(Ok(w2c_inner_stream));
 
-            while let Some(Ok(msg)) = stream.next().await {
+            let mut local_updates_stream = (!local_update_streams.is_empty())
+                .then(|| select_all(local_update_streams).boxed());
+
+            loop {
+                let msg = tokio::select! {
+                    maybe_msg = stream.next() => match maybe_msg {
+                        Some(Ok(msg)) => msg,
+                        _ => break,
+                    },
+                    maybe_local = async {
+                        match local_updates_stream.as_mut() {
+                            Some(local) => local.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match maybe_local {
+                            Some((id, Ok(pred))) => {
+                                if let Some(combined) = combined_dynamic_filters.get_mut(&id)
+                                    && let Err(error) = combined.apply_local(pred)
+                                {
+                                    let _ = dynamic_filters_error_tx.try_send(error);
+                                }
+                            }
+                            Some((_, Err(error))) => {
+                                let _ = dynamic_filters_error_tx.try_send(error);
+                            }
+                            None => {
+                                local_updates_stream = None;
+                            }
+                        }
+                        continue;
+                    }
+                };
                 match msg {
                     CoordinatorToWorkerMsg::WorkUnitBatch(work_unit_batch) => {
                         let Some(work_unit_senders) = work_unit_senders.as_mut() else {
@@ -400,22 +478,32 @@ impl Worker {
                         sampler_gate.kick_off();
                     }
                     CoordinatorToWorkerMsg::ApplyDynamicFilter(filter) => {
-                        let result = dynamic_filter_consumers
-                            .get(&filter.expression_id)
-                            .ok_or_else(|| {
-                                internal_datafusion_err!(
-                                    "received dynamic filter update for unknown consumer {}",
-                                    filter.expression_id
-                                )
-                            })
-                            .and_then(|consumer| {
-                                apply_dynamic_filter_update(
-                                    &consumer.expression,
-                                    &filter.expression,
-                                    filter.producer_schema.as_ref(),
-                                    &dynamic_filter_task_ctx,
-                                )
-                            });
+                        let result = if let Some(combined) =
+                            combined_dynamic_filters.get_mut(&filter.expression_id)
+                        {
+                            combined.apply_remote(
+                                &filter.expression,
+                                filter.producer_schema.as_ref(),
+                                &dynamic_filter_task_ctx,
+                            )
+                        } else {
+                            dynamic_filter_consumers
+                                .get(&filter.expression_id)
+                                .ok_or_else(|| {
+                                    internal_datafusion_err!(
+                                        "received dynamic filter update for unknown consumer {}",
+                                        filter.expression_id
+                                    )
+                                })
+                                .and_then(|consumer| {
+                                    apply_dynamic_filter_update(
+                                        &consumer.expression,
+                                        &filter.expression,
+                                        filter.producer_schema.as_ref(),
+                                        &dynamic_filter_task_ctx,
+                                    )
+                                })
+                        };
                         if let Err(error) = result {
                             let _ = dynamic_filters_error_tx.try_send(error);
                             // Continue to read messages. Let the coordinator handle the error
@@ -540,35 +628,85 @@ impl Worker {
     }
 }
 
+/// Streams task-local predicate updates from an isolated producer [`DynamicFilterPhysicalExpr`]
+/// so they can be merged immediately into the local consumer via [`CombinedDynamicFilter`].
+fn local_dynamic_filter_update_stream(
+    expression_id: u64,
+    expression: Arc<dyn PhysicalExpr>,
+) -> BoxStream<'static, (u64, Result<Arc<dyn PhysicalExpr>>)> {
+    futures::stream::unfold(Some((expression, 1u64)), move |state| async move {
+        let (expression, mut last_seen_generation) = state?;
+        let dynamic_filter = expression
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .expect("producer discovery returns DynamicFilterPhysicalExpr");
+
+        loop {
+            let current_gen = dynamic_filter.snapshot_generation();
+            if current_gen > last_seen_generation {
+                last_seen_generation = current_gen;
+                let pred = dynamic_filter.current();
+                let next =
+                    (!dynamic_filter.is_complete()).then_some((expression, last_seen_generation));
+                return Some(((expression_id, pred), next));
+            }
+            if dynamic_filter.is_complete() {
+                return None;
+            }
+            tokio::select! {
+                _ = dynamic_filter.wait_update() => {}
+                _ = dynamic_filter.wait_complete() => {}
+            }
+        }
+    })
+    .boxed()
+}
+
 /// Streams updates from one dynamic-filter producer until it completes or cancellation is detected.
 fn produced_dynamic_filter_stream(
     expression_id: u64,
     expression: Arc<dyn PhysicalExpr>,
     cancel_rx: watch::Receiver<bool>,
 ) -> BoxStream<'static, WorkerToCoordinatorMsg> {
-    futures::stream::unfold(Some((expression, cancel_rx)), move |state| async move {
-        let (expression, mut cancel_rx) = state?;
-        let dynamic_filter = expression
-            .downcast_ref::<DynamicFilterPhysicalExpr>()
-            .expect("producer discovery returns DynamicFilterPhysicalExpr");
+    futures::stream::unfold(
+        Some((expression, cancel_rx, 1u64)),
+        move |state| async move {
+            let (expression, mut cancel_rx, mut last_seen_generation) = state?;
+            let dynamic_filter = expression
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .expect("producer discovery returns DynamicFilterPhysicalExpr");
 
-        // `wait_update()` uses a Tokio watch channel, so multiple generations can
-        // are natively "deduped" into just one update. This helps avoid too many
-        // update messages. If this becomes an issue, we can introduce an artificial
-        // backoff.
-        let completed = tokio::select! {
-            _ = dynamic_filter.wait_update() => false,
-            _ = dynamic_filter.wait_complete() => true,
-            _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
-        };
-        let message =
-            WorkerToCoordinatorMsg::ProducedDynamicFilter(Box::new(ProducedDynamicFilter {
-                expression_id,
-                expression: MaybeEncoded::Decoded(Arc::clone(&expression)),
-            }));
-        let next = (!completed).then_some((expression, cancel_rx));
-        Some((message, next))
-    })
+            loop {
+                if *cancel_rx.borrow() {
+                    return None;
+                }
+                let current_gen = dynamic_filter.snapshot_generation();
+                let is_complete = dynamic_filter.is_complete();
+                if is_complete || current_gen > last_seen_generation {
+                    last_seen_generation = current_gen;
+                    let message = WorkerToCoordinatorMsg::ProducedDynamicFilter(Box::new(
+                        ProducedDynamicFilter {
+                            expression_id,
+                            expression: MaybeEncoded::Decoded(Arc::clone(&expression)),
+                        },
+                    ));
+                    // Re-check `is_complete` so a concurrent completion does not trigger a
+                    // redundant message on the next poll.
+                    let completed = is_complete || dynamic_filter.is_complete();
+                    let next =
+                        (!completed).then_some((expression, cancel_rx, last_seen_generation));
+                    return Some((message, next));
+                }
+
+                // `wait_update()` uses a Tokio watch channel, so multiple generations are
+                // natively coalesced into a single wake-up.
+                tokio::select! {
+                    _ = dynamic_filter.wait_update() => {}
+                    _ = dynamic_filter.wait_complete() => {}
+                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => return None,
+                }
+            }
+        },
+    )
     .boxed()
 }
 

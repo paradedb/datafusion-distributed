@@ -1,15 +1,21 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, ScalarValue, SplitPoint, internal_err};
+use datafusion::common::{
+    DataFusionError, Result, ScalarValue, SplitPoint, internal_datafusion_err, internal_err,
+};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Partitioning, RangePartitioning};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, UnKnownColumn};
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect,
+};
 use datafusion::prelude::{SessionContext, col};
 use datafusion_distributed::test_utils::localhost::start_localhost_context;
 use datafusion_distributed::test_utils::parquet::register_parquet_tables;
@@ -19,9 +25,14 @@ use datafusion_distributed::test_utils::routing::{
 use datafusion_distributed::test_utils::testdata_path;
 use datafusion_distributed::{
     DefaultSessionBuilder, DistributedConfig, DistributedExt, DistributedLeafExec,
-    display_plan_ascii, rewrite_distributed_plan_with_dynamic_filters,
+    DistributedTaskContext, MappedWorkerSessionBuilderExt, WorkerPlanRewriteEvent,
+    WorkerPlanRewriteEventResponse, display_plan_ascii,
+    rewrite_distributed_plan_with_dynamic_filters,
 };
-use std::sync::Arc;
+use futures::StreamExt;
+use std::fmt::{Debug, Formatter};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub(crate) struct TestQuery<'a> {
     sql: &'a str,
@@ -328,4 +339,217 @@ fn normalize_columns(predicate: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn Physica
             ))
         })?
         .data)
+}
+
+/// Causally verifies that intra-stage `IntersectOnUpdate` dynamic filters flow from task 0 to
+/// sibling task 1 before task 1 reads any input rows, that query results are exact, and that
+/// update counts remain bounded (no feedback loop).
+pub(crate) async fn assert_intra_stage_dynamic_filter_shared(
+    sql: &str,
+    expected_rows: usize,
+) -> Result<()> {
+    let observed_on_task_1: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let session_builder = DefaultSessionBuilder.map({
+        let observed = Arc::clone(&observed_on_task_1);
+        move |builder| {
+            let observed = Arc::clone(&observed);
+            Ok(builder
+                .with_distributed_worker_plan_rewrite_handler(
+                    move |event: WorkerPlanRewriteEvent<'_>| {
+                        let is_task_1 = event
+                            .session_config
+                            .get_extension::<DistributedTaskContext>()
+                            .is_some_and(|ctx| ctx.task_index == 1);
+                        if !is_task_1 {
+                            return Ok(WorkerPlanRewriteEventResponse::new(event.plan));
+                        }
+                        let observed = Arc::clone(&observed);
+                        let plan = event
+                            .plan
+                            .transform_up(|node| {
+                                if !node.children().is_empty() {
+                                    return Ok(Transformed::no(node));
+                                }
+                                let mut consumer_df = None;
+                                node.apply_expressions(&mut |root| {
+                                    root.apply(|expr| {
+                                        if consumer_df.is_none()
+                                            && let Ok(df) = Arc::downcast::<
+                                                DynamicFilterPhysicalExpr,
+                                            >(expr.clone())
+                                        {
+                                            consumer_df = Some(df);
+                                        }
+                                        Ok(TreeNodeRecursion::Continue)
+                                    })
+                                })?;
+                                let Some(consumer_df) = consumer_df else {
+                                    return Ok(Transformed::no(node));
+                                };
+                                Ok(Transformed::yes(
+                                    Arc::new(WaitForRemoteDynamicFilterExec::new(
+                                        node,
+                                        consumer_df,
+                                        Arc::clone(&observed),
+                                    ))
+                                        as Arc<dyn ExecutionPlan>,
+                                ))
+                            })?
+                            .data;
+                        Ok(WorkerPlanRewriteEventResponse::new(plan))
+                    },
+                )
+                .build())
+        }
+    });
+
+    let (ctx, _guard, _) = start_localhost_context(2, session_builder).await;
+    let ctx = ctx
+        .with_distributed_dynamic_filter_collection(true)?
+        .with_distributed_remote_dynamic_filters(true)?;
+    register_parquet_tables(&ctx).await?;
+
+    set_dynamic_filter_pushdown(&ctx, true)?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let results_with = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    assert_eq!(
+        results_with.iter().map(|b| b.num_rows()).sum::<usize>(),
+        expected_rows
+    );
+
+    let observed = observed_on_task_1.lock().unwrap().clone();
+    assert!(
+        observed.is_some(),
+        "expected task 1's consumer to observe a non-trivial bound from sibling task 0 before scanning"
+    );
+
+    let updates = plan
+        .metrics()
+        .expect("DistributedExec has metrics")
+        .sum(|metric| metric.value().name() == "dynamic_filter_updates_received")
+        .map_or(0, |metric| metric.as_usize());
+    assert!(
+        updates > 0 && updates < 100,
+        "expected bounded positive dynamic_filter_updates_received, got {updates}"
+    );
+
+    // Compare results against dynamic filtering disabled on a fresh context.
+    let (baseline_ctx, _baseline_guard, _) =
+        start_localhost_context(2, DefaultSessionBuilder).await;
+    register_parquet_tables(&baseline_ctx).await?;
+    set_dynamic_filter_pushdown(&baseline_ctx, false)?;
+    let baseline_plan = baseline_ctx.sql(sql).await?.create_physical_plan().await?;
+    let results_without = collect(baseline_plan, baseline_ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&results_with),
+        batches_to_sort_string(&results_without),
+        "intra-stage dynamic filtering changed query results"
+    );
+    Ok(())
+}
+
+/// Test-only wrapper that delays executing its leaf input until the consumer dynamic filter
+/// receives a non-trivial update from a sibling task.
+struct WaitForRemoteDynamicFilterExec {
+    input: Arc<dyn ExecutionPlan>,
+    dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
+    observed: Arc<Mutex<Option<String>>>,
+}
+
+impl WaitForRemoteDynamicFilterExec {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
+        observed: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            input,
+            dynamic_filter,
+            observed,
+        }
+    }
+}
+
+impl Debug for WaitForRemoteDynamicFilterExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WaitForRemoteDynamicFilterExec")
+    }
+}
+
+impl DisplayAs for WaitForRemoteDynamicFilterExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "WaitForRemoteDynamicFilterExec")
+    }
+}
+
+impl ExecutionPlan for WaitForRemoteDynamicFilterExec {
+    fn name(&self) -> &str {
+        "WaitForRemoteDynamicFilterExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            input: children.swap_remove(0),
+            dynamic_filter: Arc::clone(&self.dynamic_filter),
+            observed: Arc::clone(&self.observed),
+        }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input = Arc::clone(&self.input);
+        let schema = input.schema();
+        let df = Arc::clone(&self.dynamic_filter);
+        let observed = Arc::clone(&self.observed);
+        let stream = futures::stream::once(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let current = df.current()?;
+                    if current.to_string() != "true" {
+                        *observed.lock().unwrap() = Some(current.to_string());
+                        break;
+                    }
+                    df.wait_update().await;
+                }
+                Ok::<_, DataFusionError>(())
+            })
+            .await
+            .map_err(|_| {
+                internal_datafusion_err!("timed out waiting for sibling dynamic filter update")
+            })??;
+            input.execute(partition, context)
+        })
+        .flat_map(move |res| match res {
+            Ok(stream) => stream,
+            Err(err) => Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::once(async move { Err(err) }),
+            )),
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.input.schema(),
+            stream,
+        )))
+    }
 }

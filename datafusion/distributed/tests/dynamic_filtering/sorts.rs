@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use crate::dynamic_filtering::common::TestQuery;
+    use crate::dynamic_filtering::common::{TestQuery, assert_intra_stage_dynamic_filter_shared};
     use datafusion::common::Result;
     use datafusion_distributed::assert_snapshot;
 
-    /// A TopK SortExec applies dynamic filters to local data sources.
+    /// A TopK SortExec applies task-local dynamic filters when remote sharing is disabled.
     #[tokio::test]
     async fn local_dynamic_filters() -> Result<()> {
         let display = TestQuery::new(
@@ -16,10 +16,11 @@ mod tests {
             "#,
         )
         .with_expected_rows(10)
+        .without_remote_dynamic_filters()
         .execute()
         .await?;
 
-        // Each task in stage 1 produces a distinct filter to push down.
+        // Without remote sharing, each task in stage 1 produces a distinct filter to push down.
         assert_snapshot!(display, @"
         ┌───── DistributedExec
         │ SortPreservingMergeExec: [MinTemp@0 DESC], fetch=10
@@ -33,6 +34,22 @@ mod tests {
           └──────────────────────────────────────────────────
         ");
         Ok(())
+    }
+
+    /// Sibling tasks in a multi-task TopK stage share intersected bounds through the coordinator
+    /// during execution.
+    #[tokio::test]
+    async fn intra_stage_dynamic_filters() -> Result<()> {
+        assert_intra_stage_dynamic_filter_shared(
+            r#"
+                SELECT "MinTemp"
+                FROM weather
+                ORDER BY "MinTemp" DESC
+                LIMIT 10
+            "#,
+            10,
+        )
+        .await
     }
 
     /// A TopK sort updates dynamic filters on remote consumers across a shuffle.

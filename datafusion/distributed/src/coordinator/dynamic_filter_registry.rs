@@ -1,4 +1,7 @@
-use crate::dynamic_filtering::{discover_dynamic_filter_consumers, dynamic_filter_producer_schema};
+use crate::dynamic_filtering::{
+    DynamicFilterMergePolicy, discover_dynamic_filter_consumers, dynamic_filter_merge_policy,
+    dynamic_filter_producer_schema,
+};
 use crate::{
     ApplyDynamicFilter, CoordinatorToWorkerMsg, MaybeEncoded, ProducedDynamicFilter, TaskKey,
 };
@@ -6,35 +9,19 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, HashSet, Result, exec_err, internal_err};
 use datafusion::execution::TaskContext;
+use datafusion::execution::config::SessionConfig;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr_common::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::aggregates::AggregateExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::Count;
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion_proto::protobuf::physical_expr_node::ExprType;
 use datafusion_proto::protobuf::{
     PhysicalBinaryExprNode, PhysicalDynamicFilterNode, PhysicalExprNode,
 };
 use prost::Message;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DynamicFilterMergePolicy {
-    /// Wait for every planned producer task to report a complete dynamic filter, then
-    /// union and forward the filter. Used for partitioned joins.
-    UnionWhenAllComplete,
-    /// Wait for any producer to report a complete dynamic filter and forward it.
-    /// Used for collect left joins.
-    ForwardFirstComplete,
-    /// Intersect all updates from producers and immediately forward them. Used
-    /// for TopK and Min/Max aggregate dynamic filters where intersecting updates
-    /// is safe.
-    IntersectOnUpdate,
-}
 
 #[derive(Default)]
 pub(super) struct PlannedDynamicFilter {
@@ -101,37 +88,21 @@ impl DynamicFilterRegistry {
         self.dynamic_filter_updates_received.add(1);
     }
 
-    /// Registers a task's dynamic filters and returns the producer IDs to stream to the coordinator.
+    /// Registers a task's dynamic filter producers and consumers.
     ///
-    /// Input stages are registered before their consumers' stages in both planning modes, so
-    /// remote filter consumers below this task have already been registered. Consumers in the
-    /// same stage receive task-local updates and do not require coordinator delivery.
+    /// Call this for every task in a stage before calling [`Self::remote_producer_ids`] so that
+    /// sibling tasks in the same stage can discover each other's consumers for
+    /// [`DynamicFilterMergePolicy::IntersectOnUpdate`] filters.
     pub(crate) fn register_task(
         &self,
         task_specialized_plan: &Arc<dyn ExecutionPlan>,
         task_key: TaskKey,
-    ) -> Result<Vec<u64>> {
+        session_config: &SessionConfig,
+    ) -> Result<()> {
         let mut producers = vec![];
 
         task_specialized_plan.apply(|node| {
-            // `CollectLeft` joins broadcast an equivalent build side to every producer task,
-            // so we can forward the first completed dynamic filter.
-            //
-            // TopK and MIN/MAX bounds are independently useful and incremental, so we can use
-            // all updates.
-            //
-            // Any remaining dynamic filter should wait for completion and should be merged
-            // at the coordinator before being applied.
-            let merge_mode = if node
-                .downcast_ref::<HashJoinExec>()
-                .is_some_and(|join| matches!(join.partition_mode(), PartitionMode::CollectLeft))
-            {
-                DynamicFilterMergePolicy::ForwardFirstComplete
-            } else if node.is::<SortExec>() || node.is::<AggregateExec>() {
-                DynamicFilterMergePolicy::IntersectOnUpdate
-            } else {
-                DynamicFilterMergePolicy::UnionWhenAllComplete
-            };
+            let merge_mode = dynamic_filter_merge_policy(node.as_ref(), session_config);
             let produced_ids: HashSet<_> = node
                 .dynamic_expressions_produced()
                 .into_iter()
@@ -160,7 +131,6 @@ impl DynamicFilterRegistry {
         let consumers = discover_dynamic_filter_consumers(task_specialized_plan)?;
 
         let mut state = self.state.lock().expect("dynamic filter registry poisoned");
-        let mut remote_producer_ids = vec![];
         for (id, merge_mode, producer_schema) in producers {
             let filter = state.filters.entry(id).or_default();
             if let Some(existing) = &filter.producer_schema
@@ -180,13 +150,6 @@ impl DynamicFilterRegistry {
                 None => merge_mode,
             });
             filter.producers.entry(task_key).or_insert(None);
-            if filter
-                .consumer_tasks
-                .iter()
-                .any(|consumer| consumer.stage_id != task_key.stage_id)
-            {
-                remote_producer_ids.push(id);
-            }
         }
         for consumer in consumers {
             state
@@ -196,9 +159,45 @@ impl DynamicFilterRegistry {
                 .consumer_tasks
                 .insert(task_key);
         }
+        Ok(())
+    }
+
+    /// Returns the dynamic filter producer IDs that `task_key` should stream to the coordinator.
+    ///
+    /// Input stages and all sibling tasks of `task_key.stage_id` must already be registered via
+    /// [`Self::register_task`].
+    ///
+    /// - For [`DynamicFilterMergePolicy::IntersectOnUpdate`] (TopK and MIN/MAX), any consumer in
+    ///   another task (including sibling tasks in the same stage) benefits from intersected bounds.
+    /// - For other merge policies (`CollectLeft` and `Partitioned` joins), consumers in the same
+    ///   stage already receive their complete task-local filter directly from their local producer.
+    pub(crate) fn remote_producer_ids(&self, task_key: TaskKey) -> Vec<u64> {
+        let state = self.state.lock().expect("dynamic filter registry poisoned");
+        let mut remote_producer_ids = vec![];
+        for (&id, filter) in &state.filters {
+            if !filter.producers.contains_key(&task_key) {
+                continue;
+            }
+            let has_remote_consumer = match filter.merge_mode {
+                Some(DynamicFilterMergePolicy::IntersectOnUpdate) => filter
+                    .consumer_tasks
+                    .iter()
+                    .any(|consumer| *consumer != task_key),
+                Some(
+                    DynamicFilterMergePolicy::ForwardFirstComplete
+                    | DynamicFilterMergePolicy::UnionWhenAllComplete,
+                )
+                | None => filter
+                    .consumer_tasks
+                    .iter()
+                    .any(|consumer| consumer.stage_id != task_key.stage_id),
+            };
+            if has_remote_consumer {
+                remote_producer_ids.push(id);
+            }
+        }
         remote_producer_ids.sort_unstable();
-        remote_producer_ids.dedup();
-        Ok(remote_producer_ids)
+        remote_producer_ids
     }
 
     pub(crate) fn register_sender(
@@ -320,15 +319,26 @@ impl DynamicFilterRegistry {
         let Some((_, template)) = reports.first() else {
             return false;
         };
-        let inner_expr = merge_predicates(
-            reports
-                .iter()
-                .filter_map(|(_, report)| report.inner_expr.as_deref().cloned())
-                .collect(),
-            mode,
-        )
-        .map(Box::new);
         let is_complete = mode == DynamicFilterMergePolicy::ForwardFirstComplete || all_complete;
+        let predicates: Vec<_> = reports
+            .iter()
+            .filter_map(|(_, report)| report.inner_expr.as_deref().cloned())
+            .collect();
+        let predicates = if mode == DynamicFilterMergePolicy::IntersectOnUpdate {
+            let non_trivial: Vec<_> = predicates
+                .iter()
+                .filter(|expr| !is_proto_lit_true(expr))
+                .cloned()
+                .collect();
+            if non_trivial.is_empty() {
+                predicates.into_iter().take(1).collect()
+            } else {
+                non_trivial
+            }
+        } else {
+            predicates
+        };
+        let inner_expr = merge_predicates(predicates, mode).map(Box::new);
         if previous.is_some_and(|previous| {
             previous.inner_expr == inner_expr && previous.is_complete == is_complete
         }) {
@@ -371,11 +381,38 @@ impl DynamicFilterRegistry {
                 "Dynamic filter {id} has a merged predicate but no producer schema"
             );
         };
+        // For `IntersectOnUpdate`, skip echoing a task's own bound back to itself when it is
+        // the only producer that has reported a non-trivial predicate so far (unless the merged
+        // filter is globally complete and needs to mark consumers complete).
+        let is_intersect = filter.merge_mode == Some(DynamicFilterMergePolicy::IntersectOnUpdate);
+        let merged_is_complete = filter
+            .merged
+            .as_ref()
+            .is_some_and(|merged| merged.is_complete);
+        let single_reporting_producer = (is_intersect && !merged_is_complete)
+            .then(|| {
+                let mut reporting = filter.producers.iter().filter_map(|(task, report)| {
+                    let report = report.as_ref()?;
+                    let inner = report.inner_expr.as_deref()?;
+                    (!is_proto_lit_true(inner)).then_some(*task)
+                });
+                let first = reporting.next()?;
+                reporting.next().is_none().then_some(first)
+            })
+            .flatten();
+
         for &task_key in &filter.consumer_tasks {
-            // A task-local consumer is already updated directly by its producer.
-            if filter.producers.contains_key(&task_key) || state.delivered.contains(&(id, task_key))
-            {
+            if state.delivered.contains(&(id, task_key)) {
                 continue;
+            }
+            if filter.producers.contains_key(&task_key) {
+                // Non-intersecting producers (joins) already push their complete task-local
+                // predicate directly to task-local consumers. For intersecting producers
+                // (TopK, MIN/MAX), sibling tasks share bounds through the coordinator, so we
+                // only skip echoing a task's sole uncompleted report back to itself.
+                if !is_intersect || single_reporting_producer == Some(task_key) {
+                    continue;
+                }
             }
             let Some(sender) = state.task_senders.get(&task_key) else {
                 continue;
@@ -427,15 +464,35 @@ fn merge_predicates(
     }
 }
 
+fn is_proto_lit_true(expr: &PhysicalExprNode) -> bool {
+    static LIT_TRUE_SCALAR_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        datafusion_proto::protobuf::ScalarValue::try_from(
+            &datafusion::common::ScalarValue::Boolean(Some(true)),
+        )
+        .expect("encoding lit(true)")
+        .encode_to_vec()
+    });
+    matches!(
+        &expr.expr_type,
+        Some(ExprType::Literal(scalar)) if scalar.encode_to_vec() == *LIT_TRUE_SCALAR_BYTES
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dynamic_filtering::discover_dynamic_filter_producers;
     use crate::test_utils::plans::TestPlanBuilder;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use datafusion::physical_plan::joins::HashJoinExec;
+    use datafusion::prelude::SessionContext;
+    use tokio::sync::mpsc::unbounded_channel;
     use uuid::Uuid;
 
     #[tokio::test]
-    async fn task_local_consumers_do_not_enable_remote_updates() -> Result<()> {
+    async fn single_task_intersect_consumer_does_not_enable_remote_updates() -> Result<()> {
         let plan = TestPlanBuilder::new()
             .target_partitions(2)
             .physical_plan(r#"SELECT MIN("MinTemp") FROM weather WHERE "RainToday" = 'Yes'"#)
@@ -444,24 +501,168 @@ mod tests {
         assert!(!discover_dynamic_filter_consumers(&plan)?.is_empty());
         let registry =
             DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
-        let first_task = TaskKey {
+        let only_task = TaskKey {
             query_id: Uuid::new_v4(),
             stage_id: 1,
             task_number: 0,
         };
-        assert!(registry.register_task(&plan, first_task)?.is_empty());
-        // Another task in the same stage has its own local producer/consumer relationship.
-        assert!(
-            registry
-                .register_task(
-                    &plan,
-                    TaskKey {
-                        task_number: 1,
-                        ..first_task
-                    }
-                )?
-                .is_empty()
-        );
+        registry.register_task(&plan, only_task, &SessionConfig::new())?;
+        assert!(registry.remote_producer_ids(only_task).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_task_intersect_consumers_enable_intra_stage_updates_and_dispatch() -> Result<()>
+    {
+        let plan = TestPlanBuilder::new()
+            .target_partitions(2)
+            .physical_plan(r#"SELECT "MinTemp" FROM weather ORDER BY "MinTemp" DESC LIMIT 10"#)
+            .await;
+        let producers = discover_dynamic_filter_producers(&plan)?;
+        assert_eq!(producers.len(), 1);
+        let filter_id = producers[0].id;
+        let producer_expr = producers[0]
+            .expression
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .expect("producer is DynamicFilterPhysicalExpr");
+        let sort_col = Arc::clone(producer_expr.children()[0]);
+
+        let registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        let query_id = Uuid::new_v4();
+        let task_0 = TaskKey {
+            query_id,
+            stage_id: 1,
+            task_number: 0,
+        };
+        let task_1 = TaskKey {
+            query_id,
+            stage_id: 1,
+            task_number: 1,
+        };
+        registry.register_task(&plan, task_0, &SessionConfig::new())?;
+        registry.register_task(&plan, task_1, &SessionConfig::new())?;
+
+        // Both tasks stream updates because each has a sibling consumer in the same stage.
+        assert_eq!(registry.remote_producer_ids(task_0), vec![filter_id]);
+        assert_eq!(registry.remote_producer_ids(task_1), vec![filter_id]);
+
+        let (tx0, mut rx0) = unbounded_channel();
+        let (tx1, mut rx1) = unbounded_channel();
+        registry.register_sender(task_0, tx0)?;
+        registry.register_sender(task_1, tx1)?;
+        registry.seal_stage(1)?;
+
+        let task_ctx = SessionContext::new().task_ctx();
+        let make_report = |threshold: f64, complete: bool| -> Result<ProducedDynamicFilter> {
+            let proto = crate::codec::encode_physical_expr(&producers[0].expression, &task_ctx)?;
+            let cloned =
+                Arc::downcast::<DynamicFilterPhysicalExpr>(crate::codec::decode_physical_expr(
+                    &proto,
+                    producers[0].input_schema.as_ref(),
+                    &task_ctx,
+                )?)
+                .unwrap();
+            cloned.update(Arc::new(BinaryExpr::new(
+                Arc::clone(&sort_col),
+                Operator::Gt,
+                lit(threshold),
+            )))?;
+            if complete {
+                cloned.mark_complete();
+            }
+            Ok(ProducedDynamicFilter {
+                expression_id: filter_id,
+                expression: MaybeEncoded::Decoded(
+                    cloned as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                ),
+            })
+        };
+
+        // 1. Task 0 reports first: task 1 receives task 0's bound, task 0 is not echoed its own bound.
+        registry.record_dynamic_filter_update(task_0, make_report(10.0, false)?, &task_ctx)?;
+        assert!(rx0.try_recv().is_err());
+        assert!(rx1.try_recv().is_ok());
+
+        // 2. Task 1 reports: both tasks receive the intersected bound.
+        registry.record_dynamic_filter_update(task_1, make_report(20.0, false)?, &task_ctx)?;
+        assert!(rx0.try_recv().is_ok());
+        assert!(rx1.try_recv().is_ok());
+
+        // 3. Both complete: both tasks receive the completed merged filter.
+        registry.record_dynamic_filter_update(task_0, make_report(15.0, true)?, &task_ctx)?;
+        assert!(rx0.try_recv().is_ok());
+        assert!(rx1.try_recv().is_ok());
+        registry.record_dynamic_filter_update(task_1, make_report(20.0, true)?, &task_ctx)?;
+        let msg0 = rx0
+            .try_recv()
+            .expect("task 0 receives complete merged filter");
+        let msg1 = rx1
+            .try_recv()
+            .expect("task 1 receives complete merged filter");
+        for msg in [msg0, msg1] {
+            let CoordinatorToWorkerMsg::ApplyDynamicFilter(apply) = msg else {
+                panic!("expected ApplyDynamicFilter");
+            };
+            let decoded = crate::codec::decode_physical_expr(
+                &apply.expression.to_proto(&task_ctx)?,
+                apply.producer_schema.as_ref(),
+                &task_ctx,
+            )?;
+            let df = decoded
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .expect("decoded DynamicFilterPhysicalExpr");
+            assert!(df.is_complete());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_task_join_local_consumers_do_not_enable_remote_updates() -> Result<()> {
+        let plan = TestPlanBuilder::new()
+            .target_partitions(2)
+            .physical_plan(
+                r#"
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT DISTINCT "RainToday" AS key
+                        FROM weather
+                    ) build
+                    JOIN weather probe ON build.key = probe."RainToday"
+                "#,
+            )
+            .await;
+        // Find a HashJoinExec subtree with both producer and consumer in the same stage.
+        let mut join_found = false;
+        plan.apply(|node| {
+            if node.is::<HashJoinExec>()
+                && !node.dynamic_expressions_produced().is_empty()
+                && !discover_dynamic_filter_consumers(node)?.is_empty()
+            {
+                join_found = true;
+                let registry = DynamicFilterRegistry::new(
+                    &ExecutionPlanMetricsSet::new(),
+                    CancellationToken::new(),
+                );
+                let query_id = Uuid::new_v4();
+                let task_0 = TaskKey {
+                    query_id,
+                    stage_id: 1,
+                    task_number: 0,
+                };
+                let task_1 = TaskKey {
+                    query_id,
+                    stage_id: 1,
+                    task_number: 1,
+                };
+                registry.register_task(node, task_0, &SessionConfig::new())?;
+                registry.register_task(node, task_1, &SessionConfig::new())?;
+                assert!(registry.remote_producer_ids(task_0).is_empty());
+                assert!(registry.remote_producer_ids(task_1).is_empty());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(join_found, "expected a HashJoinExec with local consumer");
         Ok(())
     }
 
@@ -484,21 +685,242 @@ mod tests {
         plan.apply(|node| {
             if node.children().is_empty() && !discover_dynamic_filter_consumers(node)?.is_empty() {
                 consumer_count += 1;
-                assert!(registry.register_task(node, consumer_task)?.is_empty());
+                registry.register_task(node, consumer_task, &SessionConfig::new())?;
+                assert!(registry.remote_producer_ids(consumer_task).is_empty());
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
         assert_eq!(consumer_count, 1);
 
         // Keep the local consumer too: a producer can serve both local and remote consumers.
-        let remote_producers = registry.register_task(
-            &plan,
-            TaskKey {
-                stage_id: 2,
-                ..consumer_task
-            },
-        )?;
+        let producer_task = TaskKey {
+            stage_id: 2,
+            ..consumer_task
+        };
+        registry.register_task(&plan, producer_task, &SessionConfig::new())?;
+        let remote_producers = registry.remote_producer_ids(producer_task);
         assert_eq!(remote_producers, vec![producers[0].id]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_intersect_merge_policy_enables_intra_stage_and_cross_stage_updates()
+    -> Result<()> {
+        use crate::DistributedExt;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, PlanProperties, SendableRecordBatchStream,
+            apply_expression_roots,
+        };
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct CustomProducerExec {
+            input: Arc<dyn ExecutionPlan>,
+            filter: Arc<dyn PhysicalExpr>,
+        }
+
+        impl DisplayAs for CustomProducerExec {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "CustomProducerExec")
+            }
+        }
+
+        impl ExecutionPlan for CustomProducerExec {
+            fn name(&self) -> &str {
+                "CustomProducerExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                self.input.properties()
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+
+            fn apply_expressions(
+                &self,
+                f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                apply_expression_roots([&self.filter], f)
+            }
+
+            fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+                vec![Arc::clone(&self.filter)]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self {
+                    input: children.remove(0),
+                    filter: Arc::clone(&self.filter),
+                }))
+            }
+
+            fn execute(
+                &self,
+                partition: usize,
+                context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                self.input.execute(partition, context)
+            }
+        }
+
+        #[derive(Debug)]
+        struct CustomConsumerExec {
+            input: Arc<dyn ExecutionPlan>,
+            filter: Arc<dyn PhysicalExpr>,
+        }
+
+        impl DisplayAs for CustomConsumerExec {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "CustomConsumerExec")
+            }
+        }
+
+        impl ExecutionPlan for CustomConsumerExec {
+            fn name(&self) -> &str {
+                "CustomConsumerExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                self.input.properties()
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+
+            fn apply_expressions(
+                &self,
+                f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                apply_expression_roots([&self.filter], f)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self {
+                    input: children.remove(0),
+                    filter: Arc::clone(&self.filter),
+                }))
+            }
+
+            fn execute(
+                &self,
+                partition: usize,
+                context: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                self.input.execute(partition, context)
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "score",
+            DataType::Float32,
+            false,
+        )]));
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("score", 0));
+        let df: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col)],
+            lit(true),
+        ));
+        let filter_id = df.expression_id().unwrap();
+
+        let consumer: Arc<dyn ExecutionPlan> = Arc::new(CustomConsumerExec {
+            input: Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            filter: Arc::clone(&df),
+        });
+        let combined: Arc<dyn ExecutionPlan> = Arc::new(CustomProducerExec {
+            input: Arc::clone(&consumer),
+            filter: Arc::clone(&df),
+        });
+
+        let query_id = Uuid::new_v4();
+        let task_0 = TaskKey {
+            query_id,
+            stage_id: 1,
+            task_number: 0,
+        };
+        let task_1 = TaskKey {
+            query_id,
+            stage_id: 1,
+            task_number: 1,
+        };
+
+        // Without custom policy registration, `CustomProducerExec` defaults to
+        // `UnionWhenAllComplete` and does not enable intra-stage sharing.
+        let default_registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        default_registry.register_task(&combined, task_0, &SessionConfig::new())?;
+        default_registry.register_task(&combined, task_1, &SessionConfig::new())?;
+        assert!(default_registry.remote_producer_ids(task_0).is_empty());
+
+        // With `IntersectOnUpdate` registered, intra-stage sibling tasks share updates immediately
+        // without waiting for completion, and cross-stage consumers receive incremental updates.
+        let cfg = SessionConfig::new()
+            .with_distributed_dynamic_filter_merge_policy::<CustomProducerExec>(
+                DynamicFilterMergePolicy::IntersectOnUpdate,
+            );
+        assert_eq!(
+            dynamic_filter_merge_policy(combined.as_ref(), &cfg),
+            DynamicFilterMergePolicy::IntersectOnUpdate
+        );
+
+        let registry =
+            DynamicFilterRegistry::new(&ExecutionPlanMetricsSet::new(), CancellationToken::new());
+        let cross_stage_consumer = TaskKey {
+            query_id,
+            stage_id: 0,
+            task_number: 0,
+        };
+        registry.register_task(&consumer, cross_stage_consumer, &cfg)?;
+        registry.register_task(&combined, task_0, &cfg)?;
+        registry.register_task(&combined, task_1, &cfg)?;
+        assert_eq!(registry.remote_producer_ids(task_0), vec![filter_id]);
+        assert_eq!(registry.remote_producer_ids(task_1), vec![filter_id]);
+
+        let (tx_cross, mut rx_cross) = unbounded_channel();
+        let (tx_0, mut rx_0) = unbounded_channel();
+        let (tx_1, mut rx_1) = unbounded_channel();
+        registry.register_sender(cross_stage_consumer, tx_cross)?;
+        registry.register_sender(task_0, tx_0)?;
+        registry.register_sender(task_1, tx_1)?;
+        registry.seal_stage(0)?;
+        registry.seal_stage(1)?;
+
+        let task_ctx = SessionContext::new().task_ctx();
+        let proto = crate::codec::encode_physical_expr(&df, &task_ctx)?;
+        let report_expr = Arc::downcast::<DynamicFilterPhysicalExpr>(
+            crate::codec::decode_physical_expr(&proto, schema.as_ref(), &task_ctx)?,
+        )
+        .unwrap();
+        report_expr.update(Arc::new(BinaryExpr::new(
+            Arc::clone(&col),
+            Operator::Gt,
+            lit(0.75_f32),
+        )))?;
+        registry.record_dynamic_filter_update(
+            task_0,
+            ProducedDynamicFilter {
+                expression_id: filter_id,
+                expression: MaybeEncoded::Decoded(report_expr as Arc<dyn PhysicalExpr>),
+            },
+            &task_ctx,
+        )?;
+        // Incremental update reaches both the cross-stage consumer and sibling task 1
+        // immediately, without echoing back to task 0.
+        assert!(rx_cross.try_recv().is_ok());
+        assert!(rx_1.try_recv().is_ok());
+        assert!(rx_0.try_recv().is_err());
         Ok(())
     }
 }

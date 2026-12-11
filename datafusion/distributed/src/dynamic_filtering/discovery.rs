@@ -1,11 +1,82 @@
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{HashMap, HashSet, Result, internal_err};
+use datafusion::execution::config::SessionConfig;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use std::any::TypeId;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFilterMergePolicy {
+    /// Wait for every planned producer task to report a complete dynamic filter, then
+    /// union and forward the filter. Used for partitioned joins.
+    UnionWhenAllComplete,
+    /// Wait for any producer to report a complete dynamic filter and forward it.
+    /// Used for collect left joins.
+    ForwardFirstComplete,
+    /// Intersect all updates from producers and immediately forward them. Used
+    /// for TopK and Min/Max aggregate dynamic filters where intersecting updates
+    /// is safe.
+    IntersectOnUpdate,
+}
+
+/// [`SessionConfig`] extension mapping custom [`ExecutionPlan`] types to their
+/// [`DynamicFilterMergePolicy`].
+#[derive(Default, Clone)]
+struct DynamicFilterMergePolicies(HashMap<TypeId, DynamicFilterMergePolicy>);
+
+pub(crate) fn add_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+    cfg: &mut SessionConfig,
+    policy: DynamicFilterMergePolicy,
+) {
+    let mut policies = cfg
+        .get_extension::<DynamicFilterMergePolicies>()
+        .map(|v| v.as_ref().clone())
+        .unwrap_or_default();
+    policies.0.insert(TypeId::of::<T>(), policy);
+    cfg.set_extension(Arc::new(policies));
+}
+
+/// Classifies how updates from multiple tasks producing a dynamic filter from `node`
+/// can be merged.
+///
+/// - Any custom policy registered via
+///   [`crate::DistributedExt::with_distributed_dynamic_filter_merge_policy`] takes precedence.
+/// - `CollectLeft` joins broadcast an equivalent build side to every producer task, so
+///   the first completed filter can be forwarded directly.
+/// - TopK (`SortExec`) and MIN/MAX (`AggregateExec`) bounds are independently sound and
+///   monotonic, so updates from all tasks can be intersected incrementally.
+/// - Any remaining producer (such as partitioned joins) must wait for all producers to
+///   complete and union their predicates.
+pub(crate) fn dynamic_filter_merge_policy(
+    node: &dyn ExecutionPlan,
+    cfg: &SessionConfig,
+) -> DynamicFilterMergePolicy {
+    if let Some(policies) = cfg.get_extension::<DynamicFilterMergePolicies>() {
+        let type_id = match node.downcast_delegate() {
+            Some(delegate) => delegate.type_id(),
+            None => node.type_id(),
+        };
+        if let Some(&policy) = policies.0.get(&type_id) {
+            return policy;
+        }
+    }
+    if node
+        .downcast_ref::<HashJoinExec>()
+        .is_some_and(|join| matches!(join.partition_mode(), PartitionMode::CollectLeft))
+    {
+        DynamicFilterMergePolicy::ForwardFirstComplete
+    } else if node.is::<SortExec>() || node.is::<AggregateExec>() {
+        DynamicFilterMergePolicy::IntersectOnUpdate
+    } else {
+        DynamicFilterMergePolicy::UnionWhenAllComplete
+    }
+}
 
 /// A dynamic filter produced by an [`ExecutionPlan`].
 #[derive(Clone)]

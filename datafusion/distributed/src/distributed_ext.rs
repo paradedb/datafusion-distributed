@@ -3,6 +3,9 @@ use crate::config_extension_ext::{
     set_distributed_option_extension, set_distributed_option_extension_from_headers,
 };
 use crate::distributed_planner::add_distributed_blacklisted_node;
+use crate::dynamic_filtering::{
+    DynamicFilterMergePolicy, add_distributed_dynamic_filter_merge_policy,
+};
 use crate::events::{
     DesiredTaskCountHandler, DesiredTaskCountHandlers, RouteTaskHandler, RouteTaskHandlers,
     ScaleUpLeafNodeHandler, ScaleUpLeafNodeHandlers, TaskFinishedHandler, TaskFinishedHandlers,
@@ -878,6 +881,25 @@ pub trait DistributedExt: Sized {
 
     /// Same as [DistributedExt::with_distributed_blacklisted_node] but with an in-place mutation.
     fn set_distributed_blacklisted_node<T: ExecutionPlan>(&mut self);
+
+    /// Registers a custom [`DynamicFilterMergePolicy`] for dynamic filters produced by
+    /// [`ExecutionPlan`] nodes of type `T`.
+    ///
+    /// Built-in DataFusion nodes (`HashJoinExec`, `SortExec`, `AggregateExec`) have default merge
+    /// policies; custom nodes default to [`DynamicFilterMergePolicy::UnionWhenAllComplete`] unless
+    /// overridden here (for example, registering a custom Top-K or threshold-forwarding operator
+    /// with [`DynamicFilterMergePolicy::IntersectOnUpdate`]).
+    fn with_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+        self,
+        policy: DynamicFilterMergePolicy,
+    ) -> Self;
+
+    /// Same as [DistributedExt::with_distributed_dynamic_filter_merge_policy] but with an
+    /// in-place mutation.
+    fn set_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+        &mut self,
+        policy: DynamicFilterMergePolicy,
+    );
 }
 
 /// Trait to have a unified interface for getting structs & properties from SessionConfig that are used in distributed context.
@@ -1111,6 +1133,13 @@ impl DistributedExt for SessionConfig {
         add_distributed_blacklisted_node::<T>(self);
     }
 
+    fn set_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+        &mut self,
+        policy: DynamicFilterMergePolicy,
+    ) {
+        add_distributed_dynamic_filter_merge_policy::<T>(self, policy);
+    }
+
     delegate! {
         to self {
             #[call(set_distributed_option_extension)]
@@ -1246,6 +1275,13 @@ impl DistributedExt for SessionConfig {
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
             fn with_distributed_blacklisted_node<T: ExecutionPlan>(mut self) -> Self;
+
+            #[call(set_distributed_dynamic_filter_merge_policy)]
+            #[expr($;self)]
+            fn with_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                mut self,
+                policy: DynamicFilterMergePolicy,
+            ) -> Self;
         }
     }
 }
@@ -1429,6 +1465,17 @@ impl DistributedExt for SessionStateBuilder {
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
             fn with_distributed_blacklisted_node<T: ExecutionPlan>(mut self) -> Self;
+
+            fn set_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                &mut self,
+                policy: DynamicFilterMergePolicy,
+            );
+            #[call(set_distributed_dynamic_filter_merge_policy)]
+            #[expr($;self)]
+            fn with_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                mut self,
+                policy: DynamicFilterMergePolicy,
+            ) -> Self;
         }
     }
 }
@@ -1614,6 +1661,17 @@ impl DistributedExt for SessionState {
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
             fn with_distributed_blacklisted_node<T: ExecutionPlan>(mut self) -> Self;
+
+            fn set_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                &mut self,
+                policy: DynamicFilterMergePolicy,
+            );
+            #[call(set_distributed_dynamic_filter_merge_policy)]
+            #[expr($;self)]
+            fn with_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                mut self,
+                policy: DynamicFilterMergePolicy,
+            ) -> Self;
         }
     }
 }
@@ -1792,6 +1850,17 @@ impl DistributedExt for SessionContext {
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
             fn with_distributed_blacklisted_node<T: ExecutionPlan>(self) -> Self;
+
+            fn set_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                &mut self,
+                policy: DynamicFilterMergePolicy,
+            );
+            #[call(set_distributed_dynamic_filter_merge_policy)]
+            #[expr($;self)]
+            fn with_distributed_dynamic_filter_merge_policy<T: ExecutionPlan>(
+                self,
+                policy: DynamicFilterMergePolicy,
+            ) -> Self;
         }
     }
 }

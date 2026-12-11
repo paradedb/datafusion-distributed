@@ -140,15 +140,68 @@ pub(super) struct StageCoordinator<'a> {
 }
 
 impl<'a> StageCoordinator<'a> {
+    /// Specializes and registers all tasks in this stage, then dials their workers and sets up
+    /// bidirectional streams concurrently.
+    ///
+    /// Registering every task in the stage before dialing ensures that sibling tasks see each
+    /// other's dynamic filter consumers when computing `dynamic_filter_remote_producer_ids`.
+    pub(super) async fn init_bidirectional_streams(
+        &self,
+    ) -> Result<
+        Vec<(
+            Url,
+            UnboundedSender<CoordinatorToWorkerMsg>,
+            BoxStream<'static, Result<WorkerToCoordinatorMsg>>,
+        )>,
+    > {
+        let session_config = self.task_ctx.session_config();
+        let remote_dynamic_filters = is_remote_dynamic_filtering_enabled(session_config)?;
+
+        let mut specialized_plans = Vec::with_capacity(self.task_count);
+        for task_i in 0..self.task_count {
+            let specialized = self.task_specialized_plan(task_i)?;
+            let task_key = TaskKey {
+                query_id: self.query_id,
+                stage_id: self.stage_id,
+                task_number: task_i,
+            };
+            if remote_dynamic_filters {
+                self.dynamic_filter_registry.register_task(
+                    &specialized.plan,
+                    task_key,
+                    session_config,
+                )?;
+            }
+            specialized_plans.push((task_key, specialized));
+        }
+
+        let mut futures = Vec::with_capacity(self.task_count);
+        for (task_key, specialized) in specialized_plans {
+            let dynamic_filter_remote_producer_ids = if remote_dynamic_filters {
+                self.dynamic_filter_registry.remote_producer_ids(task_key)
+            } else {
+                vec![]
+            };
+            futures.push(self.init_bidirectional_stream(
+                task_key,
+                specialized,
+                dynamic_filter_remote_producer_ids,
+            ));
+        }
+        try_join_all(futures).await
+    }
+
     /// Sends a plan to a specific worker and sets up the bidirectional stream.
     ///
     /// Its returns are:
     /// - The worker URL in which the task got allocated
     /// - The coordinator-to-worker stream for producing messages that reach the worker.
     /// - The worker-to-coordinator stream for receiving messages from the worker.
-    pub(super) async fn init_bidirectional_stream(
+    async fn init_bidirectional_stream(
         &self,
-        task_i: usize,
+        task_key: TaskKey,
+        specialized: TaskSpecializedPlan,
+        dynamic_filter_remote_producer_ids: Vec<u64>,
     ) -> Result<(
         Url,
         UnboundedSender<CoordinatorToWorkerMsg>,
@@ -160,21 +213,7 @@ impl<'a> StageCoordinator<'a> {
             plan,
             depends_on_task_index,
             work_unit_feed_declarations,
-        } = self.task_specialized_plan(task_i)?;
-
-        let task_key = TaskKey {
-            query_id: self.query_id,
-            stage_id: self.stage_id,
-            task_number: task_i,
-        };
-
-        let dynamic_filter_remote_producer_ids =
-            if is_remote_dynamic_filtering_enabled(session_config)? {
-                self.dynamic_filter_registry
-                    .register_task(&plan, task_key)?
-            } else {
-                vec![]
-            };
+        } = specialized;
 
         let mut headers = get_config_extension_propagation_headers(session_config)?;
         headers.extend(get_passthrough_headers(session_config));

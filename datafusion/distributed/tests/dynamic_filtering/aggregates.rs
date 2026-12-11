@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use crate::dynamic_filtering::common::TestQuery;
+    use crate::dynamic_filtering::common::{TestQuery, assert_intra_stage_dynamic_filter_shared};
     use datafusion::common::Result;
     use datafusion_distributed::assert_snapshot;
 
-    /// A partial aggregate updates a data source in the same stage.
+    /// A partial aggregate updates a local data source when remote sharing is disabled.
     #[tokio::test]
     async fn local_dynamic_filters() -> Result<()> {
         let display = TestQuery::new(
@@ -14,10 +14,11 @@ mod tests {
                 WHERE "RainToday" = 'Yes'
             "#,
         )
+        .without_remote_dynamic_filters()
         .execute()
         .await?;
 
-        // Each task in stage 1 produces a distinct filter to push down.
+        // Without remote sharing, each task in stage 1 produces a distinct filter to push down.
         assert_snapshot!(display, @"
         ┌───── DistributedExec
         │ AggregateExec: mode=Final, gby=[], aggr=[min(weather.MinTemp)]
@@ -33,6 +34,21 @@ mod tests {
           └──────────────────────────────────────────────────
         ");
         Ok(())
+    }
+
+    /// Sibling tasks in a multi-task partial aggregate stage share intersected bounds through the
+    /// coordinator during execution.
+    #[tokio::test]
+    async fn intra_stage_dynamic_filters() -> Result<()> {
+        assert_intra_stage_dynamic_filter_shared(
+            r#"
+                SELECT MIN("MinTemp")
+                FROM weather
+                WHERE "RainToday" = 'Yes'
+            "#,
+            1,
+        )
+        .await
     }
 
     /// A partial aggregate updates a data source across a shuffle.

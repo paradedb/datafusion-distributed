@@ -1060,14 +1060,17 @@ pub(crate) fn find_all_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<&Stage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assert_snapshot;
     use crate::test_utils::mock_exec::MockExec;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::metrics::{Count, MetricValue};
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::{DisplayAs, PlanProperties};
 
     /// Builds an `output_rows` metric holding `rows`, optionally tagged with a task id.
     fn output_rows(rows: usize, task_id: Option<u64>) -> Arc<Metric> {
@@ -1172,11 +1175,63 @@ mod tests {
         assert_eq!(node_id(plan.as_ref(), 0, 1, 2), "SortExec_TopK_0_1_2")
     }
 
-    /// A leaf node that displays the [DisplayFormatType] it is displayed in.
+    #[test]
+    fn display_plan_ascii_displays_distributed_nodes_in_default_format() {
+        let plan = DistributedExec::new(format_reporting_exec());
+
+        let display = display_plan_ascii(&plan, false);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ FormatReportingExec: format=Default
+        └──────────────────────────────────────────────────
+        ");
+    }
+
+    #[test]
+    fn display_plan_ascii_with_format_displays_nodes_in_the_given_format() {
+        let plan = DistributedExec::new(format_reporting_exec());
+
+        let display = display_plan_ascii_with_format(&plan, false, DisplayFormatType::Verbose);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ FormatReportingExec: format=Verbose
+        └──────────────────────────────────────────────────
+        ");
+    }
+
+    #[test]
+    fn display_plan_ascii_with_format_displays_each_leaf_variant_in_the_given_format() -> Result<()>
+    {
+        let leaf = DistributedLeafExec::try_new(
+            format_reporting_exec(),
+            [format_reporting_exec(), format_reporting_exec()],
+        )?;
+        let plan = DistributedExec::new(Arc::new(leaf));
+
+        let display = display_plan_ascii_with_format(&plan, false, DisplayFormatType::Verbose);
+
+        assert_snapshot!(display, @"
+        ┌───── DistributedExec
+        │ DistributedLeafExec:
+        │   t0: FormatReportingExec: format=Verbose
+        │   t1: FormatReportingExec: format=Verbose
+        └──────────────────────────────────────────────────
+        ");
+        Ok(())
+    }
+
+    /// A leaf whose display is the [DisplayFormatType] it was displayed in.
+    fn format_reporting_exec() -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        Arc::new(FormatReportingExec(MockExec::new(vec![], schema)))
+    }
+
     #[derive(Debug)]
     struct FormatReportingExec(MockExec);
 
-    impl datafusion::physical_plan::DisplayAs for FormatReportingExec {
+    impl DisplayAs for FormatReportingExec {
         fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             write!(f, "FormatReportingExec: format={t:?}")
         }
@@ -1187,7 +1242,7 @@ mod tests {
             "FormatReportingExec"
         }
 
-        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        fn properties(&self) -> &Arc<PlanProperties> {
             self.0.properties()
         }
 
@@ -1197,11 +1252,8 @@ mod tests {
 
         fn apply_expressions(
             &self,
-            f: &mut dyn FnMut(
-                &Arc<dyn PhysicalExpr>,
-            )
-                -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
-        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
             self.0.apply_expressions(f)
         }
 
@@ -1219,55 +1271,5 @@ mod tests {
         ) -> Result<SendableRecordBatchStream> {
             self.0.execute(partition, context)
         }
-    }
-
-    fn format_reporting_distributed_plan() -> DistributedExec {
-        DistributedExec::new(format_reporting_leaf())
-    }
-
-    #[test]
-    fn display_plan_ascii_displays_distributed_nodes_in_default_format() {
-        let plan = format_reporting_distributed_plan();
-        let display = display_plan_ascii(&plan, false);
-        assert!(
-            display.contains("FormatReportingExec: format=Default"),
-            "{display}"
-        );
-    }
-
-    fn format_reporting_leaf() -> Arc<dyn ExecutionPlan> {
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        Arc::new(FormatReportingExec(MockExec::new(vec![], schema)))
-    }
-
-    #[test]
-    fn display_plan_ascii_with_format_passes_the_format_to_nodes() {
-        let plan = format_reporting_distributed_plan();
-        for (format, expected) in [
-            (DisplayFormatType::Default, "format=Default"),
-            (DisplayFormatType::Verbose, "format=Verbose"),
-        ] {
-            for show_metrics in [false, true] {
-                let display = display_plan_ascii_with_format(&plan, show_metrics, format);
-                assert!(display.contains(expected), "{display}");
-            }
-        }
-    }
-
-    #[test]
-    fn display_plan_ascii_with_format_passes_the_format_to_leaf_variants() -> Result<()> {
-        let leaf = DistributedLeafExec::try_new(
-            format_reporting_leaf(),
-            [format_reporting_leaf(), format_reporting_leaf()],
-        )?;
-        let plan = DistributedExec::new(Arc::new(leaf));
-        let display = display_plan_ascii_with_format(&plan, false, DisplayFormatType::Verbose);
-        for task in ["t0", "t1"] {
-            assert!(
-                display.contains(&format!("{task}: FormatReportingExec: format=Verbose")),
-                "{display}"
-            );
-        }
-        Ok(())
     }
 }

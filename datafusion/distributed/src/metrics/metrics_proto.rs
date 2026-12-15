@@ -11,8 +11,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::{
-    AvgLatencyMetric, BytesCounterMetric, FirstLatencyMetric, MaxGaugeMetric, MaxLatencyMetric,
-    MinLatencyMetric, P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,
+    AvgLatencyMetric, BytesCounterMetric, FirstLatencyMetric, MaxFloatGaugeMetric, MaxGaugeMetric,
+    MaxLatencyMetric, MinLatencyMetric, P50LatencyMetric, P75LatencyMetric, P95LatencyMetric,
+    P99LatencyMetric,
 };
 
 /// df_metrics_set_to_proto converts a [MetricsSet] to a [pb::MetricsSet].
@@ -251,6 +252,17 @@ pub fn df_metric_to_proto(metric: Arc<Metric>) -> Result<pb::Metric, DataFusionE
                     value: Some(pb::metric::Value::CustomMaxGauge(pb::MaxGauge {
                         name: name.to_string(),
                         value: max_gauge.value() as u64,
+                    })),
+                    partition,
+                    labels,
+                })
+            } else if let Some(max_float_gauge) =
+                value.as_any().downcast_ref::<MaxFloatGaugeMetric>()
+            {
+                Ok(pb::Metric {
+                    value: Some(pb::metric::Value::CustomMaxFloatGauge(pb::MaxFloatGauge {
+                        name: name.to_string(),
+                        value_bits: max_float_gauge.to_bits(),
                     })),
                     partition,
                     labels,
@@ -576,6 +588,17 @@ pub fn metric_proto_to_df(metric: pb::Metric) -> Result<Arc<Metric>, DataFusionE
         }
         Some(pb::metric::Value::CustomMaxGauge(gauge)) => {
             let value = MaxGaugeMetric::from_value(gauge.value as usize);
+            Ok(Arc::new(Metric::new_with_labels(
+                MetricValue::Custom {
+                    name: Cow::Owned(gauge.name),
+                    value: Arc::new(value),
+                },
+                partition,
+                labels,
+            )))
+        }
+        Some(pb::metric::Value::CustomMaxFloatGauge(gauge)) => {
+            let value = MaxFloatGaugeMetric::from_bits(gauge.value_bits);
             Ok(Arc::new(Metric::new_with_labels(
                 MetricValue::Custom {
                     name: Cow::Owned(gauge.name),
@@ -1376,5 +1399,44 @@ mod tests {
             }
             _ => panic!("expected Custom metrics"),
         }
+    }
+
+    #[test]
+    fn test_max_float_gauge_metric_roundtrip() {
+        let values = [f64::from(0.000025033638_f32), -2.5, f64::NEG_INFINITY];
+        let mut metrics_set = MetricsSet::new();
+        for (partition, value) in values.into_iter().enumerate() {
+            metrics_set.push(Arc::new(Metric::new(
+                MetricValue::Custom {
+                    name: Cow::Borrowed("score_threshold"),
+                    value: Arc::new(MaxFloatGaugeMetric::from_value(value)),
+                },
+                Some(partition),
+            )));
+        }
+
+        let proto = df_metrics_set_to_proto(&metrics_set).unwrap();
+        assert_eq!(proto.metrics.len(), values.len());
+
+        let rt = metrics_set_proto_to_df(proto).unwrap();
+        let rt: Vec<(String, f64)> = rt
+            .iter()
+            .map(|metric| match metric.value() {
+                MetricValue::Custom { name, value } => (
+                    name.to_string(),
+                    value
+                        .as_any()
+                        .downcast_ref::<MaxFloatGaugeMetric>()
+                        .unwrap()
+                        .value(),
+                ),
+                _ => panic!("expected Custom metrics"),
+            })
+            .collect();
+        let expected: Vec<(String, f64)> = values
+            .into_iter()
+            .map(|v| ("score_threshold".to_string(), v))
+            .collect();
+        assert_eq!(rt, expected);
     }
 }

@@ -2,6 +2,7 @@ mod aggregate_by_name;
 mod bytes_metric;
 pub(crate) mod generated;
 mod latency_metric;
+mod max_float_gauge_metric;
 mod max_gauge_metric;
 mod metrics_proto;
 mod plan_dump;
@@ -14,6 +15,7 @@ pub use latency_metric::{
     AvgLatencyMetric, FirstLatencyMetric, LatencyMetricExt, MaxLatencyMetric, MinLatencyMetric,
     P50LatencyMetric, P75LatencyMetric, P95LatencyMetric, P99LatencyMetric,
 };
+pub use max_float_gauge_metric::{FloatGaugeMetricExt, MaxFloatGaugeMetric};
 pub use max_gauge_metric::{GaugeMetricExt, MaxGaugeMetric};
 pub(crate) use metrics_proto::{df_metrics_set_to_proto, metrics_set_proto_to_df};
 pub use plan_dump::{

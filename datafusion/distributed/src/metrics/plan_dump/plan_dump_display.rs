@@ -948,6 +948,37 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn float_gauges_are_dumped_exactly() -> Result<()> {
+        use crate::MaxFloatGaugeMetric;
+        use crate::metrics::plan_dump::plan_dump_generation::{TaskValues, metric_column};
+        use datafusion::physical_plan::metrics::MetricValue;
+
+        let gauge = |value: f64| MetricValue::Custom {
+            name: Cow::Borrowed("score_threshold"),
+            value: Arc::new(MaxFloatGaugeMetric::from_value(value)),
+        };
+        let values = [-1.5, f64::from(0.000025033638_f32), 12345.678];
+        let tasks: TaskValues = (0..).zip(values.map(|v| Cow::Owned(gauge(v)))).collect();
+
+        // Even with a coarse accuracy for counts, the bits of the floats must not be bucketed.
+        let opts = GeneratePlanDumpOptions::default().with_count_relative_accuracy(0.1);
+        let column = metric_column(&tasks, &opts)?.expect("float gauges are dumped");
+        let undumped = undump_metrics(&[column])?;
+
+        let undumped: Vec<f64> = (undumped.iter())
+            .map(|metric| match metric.value() {
+                MetricValue::Custom { value, .. } => (value.as_any())
+                    .downcast_ref::<MaxFloatGaugeMetric>()
+                    .expect("a MaxFloatGaugeMetric")
+                    .value(),
+                other => panic!("expected a custom metric, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(undumped, values);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn excluded_metrics_are_not_dumped() -> Result<()> {
         let query = r#"SELECT "MinTemp", "RainToday" FROM weather WHERE "Rainfall" > 0"#;

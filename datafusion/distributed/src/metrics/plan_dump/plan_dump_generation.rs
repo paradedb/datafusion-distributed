@@ -5,8 +5,8 @@ use crate::metrics::plan_dump::node_dump_display::{FullNodeDumpDisplay, NodeDump
 use crate::stage::stage_partition_count;
 use crate::{
     AvgLatencyMetric, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, DistributedExec, DistributedLeafExec,
-    MaxLatencyMetric, NetworkBoundaryExt, P50LatencyMetric, P75LatencyMetric, P95LatencyMetric,
-    P99LatencyMetric, Stage,
+    MaxFloatGaugeMetric, MaxLatencyMetric, NetworkBoundaryExt, P50LatencyMetric, P75LatencyMetric,
+    P95LatencyMetric, P99LatencyMetric, Stage,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -193,6 +193,8 @@ impl GeneratePlanDumpOptions {
                 | Value::CustomP99Latency(_)
                 | Value::CustomFirstLatency(_),
             ) => self.time_accuracy,
+            // The value is carried as the bits of a float, which bucketing would corrupt.
+            Some(Value::CustomMaxFloatGauge(_)) => 0.0,
             _ => self.count_accuracy,
         }
     }
@@ -330,7 +332,7 @@ fn dump_metrics(
 }
 
 /// The value of a metric for each task.
-type TaskValues<'a> = BTreeMap<u64, Cow<'a, MetricValue>>;
+pub(super) type TaskValues<'a> = BTreeMap<u64, Cow<'a, MetricValue>>;
 
 /// The value of each metric for each task, aggregating the values of the task's partitions, with
 /// metrics sorted by name so that the same metrics always produce the same dump.
@@ -379,7 +381,7 @@ fn aggregate(aggregated: &mut Cow<MetricValue>, value: &MetricValue) {
 /// The column of a metric's values for each task. All of them share the kind and name of the
 /// first one, which is dumped as the column's metric, and the rest only contribute their numbers.
 /// Metrics that a dump leaves out, like timestamps, have no column.
-fn metric_column(
+pub(super) fn metric_column(
     tasks: &TaskValues,
     opts: &GeneratePlanDumpOptions,
 ) -> Result<Option<pb::MetricColumn>> {
@@ -442,9 +444,13 @@ fn push_numbers(values: &mut Vec<u64>, value: &MetricValue) {
             values.extend([ratio_metrics.part(), ratio_metrics.total()].map(|n| n as u64))
         }
         MetricValue::Custom { value, .. } => {
-            match value.as_any().downcast_ref::<AvgLatencyMetric>() {
-                Some(avg) => values.extend([avg.nanos_sum(), avg.count()].map(|n| n as u64)),
-                None => values.push(value.as_usize() as u64),
+            let any = value.as_any();
+            if let Some(avg) = any.downcast_ref::<AvgLatencyMetric>() {
+                values.extend([avg.nanos_sum(), avg.count()].map(|n| n as u64))
+            } else if let Some(float) = any.downcast_ref::<MaxFloatGaugeMetric>() {
+                values.push(float.to_bits())
+            } else {
+                values.push(value.as_usize() as u64)
             }
         }
         value => values.push(value.as_usize() as u64),
@@ -487,6 +493,7 @@ pub(super) fn metric_values(metric: &mut pb::Metric) -> Result<Vec<&mut u64>> {
         Some(Value::CustomFirstLatency(v)) => vec![&mut v.value],
         Some(Value::CustomBytesCount(v)) => vec![&mut v.value],
         Some(Value::CustomMaxGauge(v)) => vec![&mut v.value],
+        Some(Value::CustomMaxFloatGauge(v)) => vec![&mut v.value_bits],
         Some(Value::PeakMemoryUsage(v)) => vec![&mut v.value],
         // Timestamps are dropped and percentiles resolved by [optimize_metric].
         unsupported @ (Some(

@@ -39,10 +39,11 @@ pub use execution_plans::{
 };
 pub use metrics::{
     AvgLatencyMetric, BytesCounterMetric, BytesMetricExt, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
-    DisplayPlanDumpOptions, DistributedMetricsFormat, FirstLatencyMetric, FullNodeDumpDisplay,
-    GaugeMetricExt, GeneratePlanDumpOptions, LatencyMetricExt, MaxGaugeMetric, MaxLatencyMetric,
-    MinLatencyMetric, MinimalNodeDumpDisplay, NodeDumpDisplay, P50LatencyMetric, P75LatencyMetric,
-    P95LatencyMetric, P99LatencyMetric, decode_metrics_set, display_plan_dump, encode_metrics_set,
+    DisplayPlanDumpOptions, DistributedMetricsFormat, FirstLatencyMetric, FloatGaugeMetricExt,
+    FullNodeDumpDisplay, GaugeMetricExt, GeneratePlanDumpOptions, LatencyMetricExt,
+    MaxFloatGaugeMetric, MaxGaugeMetric, MaxLatencyMetric, MinLatencyMetric,
+    MinimalNodeDumpDisplay, NodeDumpDisplay, P50LatencyMetric, P75LatencyMetric, P95LatencyMetric,
+    P99LatencyMetric, decode_metrics_set, display_plan_dump, encode_metrics_set,
     generate_plan_dump, rewrite_distributed_plan_with_metrics,
 };
 pub use protocol::LocalWorkerContext;

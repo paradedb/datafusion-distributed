@@ -566,11 +566,9 @@ impl DistributedCodec {
         } else if let Some(node) = node.downcast_ref::<NetworkCoalesceExec>() {
             let is_range = matches!(node.properties().partitioning, Partitioning::Range(_));
             let ordering = match (is_range, node.properties().output_ordering()) {
-                (true, Some(ordering)) => serialize_physical_sort_exprs(
-                    ordering.iter().cloned(),
-                    codec,
-                    proto_converter,
-                )?,
+                (true, Some(ordering)) => {
+                    serialize_physical_sort_exprs(ordering.iter().cloned(), codec, proto_converter)?
+                }
                 _ => vec![],
             };
             let inner = NetworkCoalesceExecProto {

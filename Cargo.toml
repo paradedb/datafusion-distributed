@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "datafusion/cost-model",
     "datafusion/datasets",
     "datafusion/distributed",
     "datafusion/distributed-benchmarks",
@@ -27,7 +28,6 @@ disallowed-methods = "deny"
 inherits = "release"
 debug = "line-tables-only"
 strip = false
-
 # `datafusion-iceberg` depends on crates.io `datafusion`. Without this patch it pulls a second
 # copy of DataFusion next to the paradedb fork pinned in `[workspace.dependencies]`, and the
 # iceberg crate fails to compile with mismatched `Expr` types from the two copies.

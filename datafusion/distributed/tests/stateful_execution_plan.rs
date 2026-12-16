@@ -20,7 +20,7 @@ mod tests {
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         execute_stream,
     };
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::mock_exec::MockExec;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
@@ -115,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn head_stage_releases_hash_join_memory_on_completion()
     -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = start_in_memory_context(1, DefaultSessionBuilder).await;
+        let ctx = start_in_memory_cluster(1, DefaultSessionBuilder).await;
         let (schema, batch) = id_batch(1024)?;
 
         let build_input = Arc::new(MockExec::new(vec![Ok(batch.clone())], Arc::clone(&schema)));
@@ -153,7 +153,7 @@ mod tests {
     #[tokio::test]
     async fn head_stage_drops_unpolled_short_circuited_streams_on_completion()
     -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = start_in_memory_context(1, DefaultSessionBuilder).await;
+        let ctx = start_in_memory_cluster(1, DefaultSessionBuilder).await;
         let (schema, batch) = id_batch(1024)?;
 
         let empty_outer_left: Arc<dyn ExecutionPlan> =

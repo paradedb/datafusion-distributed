@@ -3,7 +3,7 @@ mod tests {
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::Result;
     use datafusion::physical_plan::collect;
-    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_context;
+    use datafusion_distributed::test_utils::in_memory_channel_resolver::start_in_memory_cluster;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::parquet::RangeJoinFixture;
     use datafusion_distributed::{
@@ -112,7 +112,7 @@ mod tests {
         let fixture = RangeJoinFixture::try_new()?;
         // This harness sends every stage plan through gRPC, including the single-task
         // LIMIT stage containing the gather.
-        let ctx = start_in_memory_context(6, DefaultSessionBuilder)
+        let ctx = start_in_memory_cluster(6, DefaultSessionBuilder)
             .await
             .with_distributed_desired_task_count_handler(6usize)
             .with_distributed_dynamic_task_count(true)?
